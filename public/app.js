@@ -7,7 +7,14 @@ const $ = id => document.getElementById(id);
 // ──────────────────────────────────────────────────
 // State
 // ──────────────────────────────────────────────────
-const CONFIG = { historySheetId: null, allowedDomain: null, adminEmails: [], localTest: false };
+const CONFIG = { historySheetId: null, allowedDomain: null, localTest: false };
+
+// ตัวตนและสิทธิ์ — มาจากระบบกลาง (Central Login)
+//
+// ของจริงอยู่ใน cookie แบบ HttpOnly ที่ JavaScript อ่านไม่ได้
+// ก้อนนี้เป็นแค่สำเนาไว้วาดหน้าจอ แก้ตรงนี้ไม่ได้สิทธิ์เพิ่ม เพราะฝั่งเซิร์ฟเวอร์
+// ตรวจจาก cookie เสมอ ไม่เคยเชื่อค่าที่หน้าเว็บส่งมา
+const sso = { authed: false, email: '', name: '', level: 'none', isAdmin: false };
 
 const state = {
   refreshToken: localStorage.getItem('google_refresh_token') || '',
@@ -40,6 +47,12 @@ async function fetchJson(url, opts = {}) {
   const txt = await res.text();
   let data;
   try { data = JSON.parse(txt); } catch { data = { raw: txt }; }
+  // เซสชันหมดอายุระหว่างเปิดหน้าค้างไว้ — พาไปเข้าสู่ระบบใหม่แทนที่จะโชว์ error ที่คนอ่านไม่รู้เรื่อง
+  // เช็ค data.login ด้วย เพื่อไม่ให้ 401 จากที่อื่น (เช่น Google ปฏิเสธ token) พาหลุดหน้าไปด้วย
+  if (res.status === 401 && data?.login) {
+    goToCentralLogin();
+    throw new Error('เซสชันหมดอายุ — กำลังพาไปเข้าสู่ระบบใหม่');
+  }
   if (!res.ok) throw new Error(data?.error || data?.message || `HTTP ${res.status}`);
   return data;
 }
@@ -129,27 +142,35 @@ function showAlert({ iconName, title, desc, confirmText, confirmClass }) {
 // ──────────────────────────────────────────────────
 // Auth UI
 // ──────────────────────────────────────────────────
+// ok = เชื่อม Google Sheets แล้วหรือยัง (คนละเรื่องกับ "ล็อกอินแล้วหรือยัง")
+// มาถึงตรงนี้ได้แปลว่าผ่านระบบกลางมาแล้วเสมอ — ไม่งั้น bootstrap จะพาไปล็อกอินก่อน
 function setAuthed(ok) {
-  $('btnLogout').disabled       = !ok;
-  $('sheetUrl').disabled        = !ok;
-  $('larkUrl').disabled         = !ok;
-  $('syncDirection').disabled   = !ok;
-  $('syncMode').disabled        = !ok;
-  $('syncInterval').disabled    = !ok;
-  $('noHeader').disabled        = !ok;
-  $('btnSyncNow').disabled      = !ok;
-  $('btnSaveCron').disabled     = !ok;
-  $('btnPickColumns').disabled  = !ok;
+  // แก้ไขอะไรไม่ได้ถ้าสิทธิ์จากระบบกลางมีแค่ระดับ "ดู"
+  const canEdit = ok && (sso.level === 'edit' || sso.level === 'manage');
 
+  $('btnLogout').disabled       = !ok;
+  $('sheetUrl').disabled        = !canEdit;
+  $('larkUrl').disabled         = !canEdit;
+  $('syncDirection').disabled   = !canEdit;
+  $('syncMode').disabled        = !canEdit;
+  $('syncInterval').disabled    = !canEdit;
+  $('noHeader').disabled        = !canEdit;
+  $('btnSyncNow').disabled      = !canEdit;
+  $('btnSaveCron').disabled     = !canEdit;
+  $('btnPickColumns').disabled  = !canEdit;
+
+  // ป้ายบนหัวบอก "คุณคือใคร" ตามระบบกลาง ไม่ใช่บัญชี Google ที่เชื่อมไว้
+  // สองอันนี้อาจเป็นคนละบัญชีกันได้ และตัวที่กำหนดสิทธิ์คือตัวแรก
   const chip = $('authChip');
+  chip.className = sso.authed ? 'user-badge active' : 'user-badge';
+  chip.innerHTML = `<div class="user-dot"></div>${escHtml(sso.email || 'Not signed in')}`
+    + (sso.authed ? ` <span style="opacity:.6">· ${escHtml(sso.level)}</span>` : '')
+    + (ok ? '' : ' <span style="opacity:.6">· ยังไม่ได้เชื่อม Google</span>');
+
   if (ok) {
-    chip.innerHTML = `<div class="user-dot"></div>${escHtml(state.userEmail)}`;
-    chip.className = 'user-badge active';
     requestNotifPermission();
     loadPairs();
   } else {
-    chip.innerHTML = '<div class="user-dot"></div>Not signed in';
-    chip.className = 'user-badge';
     renderPairs([]);
   }
   updateTabVisibility();
@@ -468,13 +489,60 @@ async function onOauthMessage(ev) {
   }
 }
 
-function logout() {
+async function logout() {
+  // ล้างทั้งสองด่าน: ตัด Google ที่เก็บไว้ในเครื่อง แล้วทิ้งเซสชันของระบบกลาง
+  //
+  // ออกจากเครื่องมือนี้เท่านั้น ไม่ได้ออกจากระบบกลางด้วย — กดเข้าใหม่จะเข้าได้เลย
+  // ถ้าต้องการหลุดทุกเว็บพร้อมกัน ต้องไปกดออกที่ระบบกลาง
   localStorage.removeItem('google_refresh_token');
   localStorage.removeItem('google_user_email');
   state.refreshToken = '';
   state.userEmail    = '';
-  setAuthed(false);
-  log('Logged out');
+  try { await fetch('/api/auth/sso/logout', { method: 'POST' }); } catch {}
+  log('ออกจากระบบแล้ว');
+  goToCentralLogin();
+}
+
+// ──────────────────────────────────────────────────
+// ระบบกลาง (Central Login)
+// ──────────────────────────────────────────────────
+//
+// มีสองด่านซ้อนกัน อย่าสับสน:
+//   ระบบกลาง → ได้เข้าใช้เครื่องมือนี้ไหม และทำอะไรได้บ้าง
+//   Google   → เข้าถึง Google Sheets ได้ไหม (ปุ่มเชื่อมด้านบน)
+// ผ่านด่านแรกไม่ได้ = ไม่ได้เห็นหน้าเลย · ผ่านแรกแต่ยังไม่ผ่านสอง = เห็นหน้าแต่ซิงก์ไม่ได้
+
+async function refreshSso() {
+  try {
+    const r = await fetchJson('/api/auth/sso/me');
+    Object.assign(sso, {
+      authed: !!r.authed,
+      email:  r.email || '',
+      name:   r.name || '',
+      level:  r.level || 'none',
+      isAdmin: !!r.isAdmin,
+    });
+    return r;
+  } catch {
+    // ถามไม่ได้ (เน็ตสะดุด) — ถือว่ายังเหมือนเดิม อย่าเตะคนออกเพราะคำถามเดียวไม่ผ่าน
+    return null;
+  }
+}
+
+function goToCentralLogin() {
+  window.location.href = '/api/auth/sso/start';
+}
+
+// เฝ้าว่าแอดมินเตะเราออกจากระบบกลางหรือยัง — หัวใจของ "ออกที่เดียวหลุดทุกเว็บ"
+// ถ้าไม่มีข้อนี้ คนที่ถูกเตะออกจะใช้หน้านี้ต่อได้จนกว่าจะปิดแท็บ
+function watchSsoSession() {
+  setInterval(async () => {
+    const r = await refreshSso();
+    if (r && r.authed === false) {
+      alert(r.reason || 'เซสชันหมดอายุ — กำลังพาไปเข้าสู่ระบบใหม่');
+      goToCentralLogin();
+    }
+  }, 60000);
 }
 
 // ──────────────────────────────────────────────────
@@ -942,9 +1010,10 @@ async function deletePair(rowId) {
 // ──────────────────────────────────────────────────
 // Tab navigation (Auto-sync + Logs are admin-only)
 // ──────────────────────────────────────────────────
+// แอดมิน = ระบบกลางให้ระดับ manage — เลิกเทียบกับรายชื่ออีเมลที่ตั้งไว้ใน env
+// (รายชื่อนั้นเคยถูกส่งมาให้เบราว์เซอร์ทุกคนอ่านได้ด้วย ตอนนี้เอาออกแล้ว)
 function isAdmin() {
-  return !!state.userEmail &&
-    (CONFIG.adminEmails || []).includes(state.userEmail.toLowerCase());
+  return !!sso.isAdmin;
 }
 
 // Slide the gradient capsule under the active tab.
@@ -1155,7 +1224,6 @@ async function bootstrap() {
     const cfg = await fetchJson('/api/config');
     CONFIG.historySheetId = cfg.historySheetId;
     CONFIG.allowedDomain  = cfg.allowedDomain;
-    CONFIG.adminEmails    = (cfg.adminEmails || []).map(s => String(s).toLowerCase());
     CONFIG.localTest      = !!cfg.localTest;
     $('histLabel').textContent = cfg.historySheetId || '(missing)';
     log('Config loaded', cfg);
@@ -1168,12 +1236,41 @@ async function bootstrap() {
   if (CONFIG.localTest) {
     state.refreshToken = state.refreshToken || 'local';
     state.userEmail    = state.userEmail    || 'local-test';
+    sso.authed = true; sso.email = 'local-test'; sso.level = 'manage'; sso.isAdmin = true;
     setAuthed(true);
     log('Local test mode — ไม่ต้อง login');
-  } else if (state.refreshToken && state.userEmail) {
+    updateTabVisibility();
+    return;
+  }
+
+  // ── ด่านแรก: ระบบกลาง ──
+  await refreshSso();
+  if (!sso.authed) {
+    // ถ้าล็อกอินระบบกลางค้างไว้อยู่แล้ว จะเด้งกลับมาทันทีโดยไม่ต้องกรอกอะไร
+    // นี่คือจุดที่ทำให้มันเป็น SSO จริง ๆ ไม่ใช่แค่หน้าล็อกอินอีกหน้า
+    //
+    // กันวนไม่รู้จบด้วยธงใน sessionStorage — ถ้าเพิ่งพาไปแล้วยังกลับมาไม่ล็อกอิน
+    // แปลว่ามีอะไรผิดปกติ (cookie โดนบล็อก · ตั้งค่าผิด) ให้หยุดแล้วโชว์ปุ่มแทน
+    if (sessionStorage.getItem('sso_redirected') === '1') {
+      sessionStorage.removeItem('sso_redirected');
+      log('[ERR] เข้าสู่ระบบไม่สำเร็จ — กดปุ่มเข้าสู่ระบบเพื่อลองอีกครั้ง');
+      updateInfoRow();
+      updateTabVisibility();
+      return;
+    }
+    sessionStorage.setItem('sso_redirected', '1');
+    return goToCentralLogin();
+  }
+  sessionStorage.removeItem('sso_redirected');
+  log(`เข้าสู่ระบบแล้ว: ${sso.email} · สิทธิ์ระดับ ${sso.level}`);
+  watchSsoSession();
+
+  // ── ด่านสอง: Google (เฉพาะเพื่อเข้าถึง Sheets) ──
+  if (state.refreshToken && state.userEmail) {
     setAuthed(true);
   } else {
-    updateInfoRow();
+    setAuthed(false);   // ยังต้องเรียก เพื่อให้ป้ายบนหัวขึ้นชื่อคนที่ล็อกอินระบบกลางแล้ว
+    log('ยังไม่ได้เชื่อม Google Sheets — กดปุ่มเชื่อมต่อก่อนถึงจะซิงก์ได้');
   }
   updateTabVisibility();
 }

@@ -8,10 +8,17 @@
 import { json, methodNotAllowed, errorResponse } from "./_lib/http.js";
 import { refreshAccessToken } from "./_lib/google/oauth.js";
 import { listSourceColumns, listSourceFilterFields } from "./_services/list-columns.js";
+import { requireSso } from "./_lib/sso.js";
 
 export default async function handler(req, res){
   try{
     if(req.method !== "POST") return methodNotAllowed(res);
+
+    // อ่านอย่างเดียว (แค่ส่องชื่อคอลัมน์) แต่ยังต้องล็อกอิน — ไม่งั้นใครก็ยิงเข้ามา
+    // ใช้ token ของคนอื่นส่องว่าใน Sheet มีคอลัมน์อะไรบ้างได้
+    const sess = requireSso(req, res, "view");
+    if(!sess) return;
+
     const body = req.body || {};
     const refreshToken = body.refreshToken || body.refresh_token || "";
     if(!refreshToken) throw new Error("Missing refreshToken");

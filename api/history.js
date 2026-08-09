@@ -8,8 +8,9 @@
 //   DELETE /api/history            { refreshToken, all:1 } → clear own rows (all, if admin)
 import { json, methodNotAllowed, errorResponse } from "./_lib/http.js";
 import { getConfig } from "./_lib/config.js";
-import { refreshAccessToken, emailFromAccessToken } from "./_lib/google/oauth.js";
+import { refreshAccessToken } from "./_lib/google/oauth.js";
 import { sheetsGetValues, sheetsClear } from "./_lib/google/sheets.js";
+import { requireSso, isAdmin as ssoIsAdmin } from "./_lib/sso.js";
 
 const MAX_ITEMS = 500;
 const USER_COL = 4;   // logHistory column E = user email
@@ -41,15 +42,18 @@ const owns = (r, email) => String(r[USER_COL] || "").trim().toLowerCase() === em
 export default async function handler(req, res){
   try{
     const cfg = getConfig();
+
+    // ตัวตนมาจากระบบกลาง — เมื่อก่อนถอดจาก refresh token ของ Google ที่เบราว์เซอร์ส่งมา
+    // ซึ่งแปลว่าใครมี token ของคนอื่นก็อ่านประวัติของคนนั้นได้
+    // ดู DELETE ต้องมีสิทธิ์แก้ไข ส่วนอ่านอย่างเดียวขอแค่ระดับดู
+    const sess = requireSso(req, res, req.method === "DELETE" ? "edit" : "view");
+    if(!sess) return;
+    const callerEmail = sess.email;
+    const isAdmin = ssoIsAdmin(sess);
+
     const ownerRefresh = process.env.SYNC_OWNER_REFRESH_TOKEN;
     if(!ownerRefresh) return json(res, 400, { ok: false, error: "Missing SYNC_OWNER_REFRESH_TOKEN env" });
     if(!cfg.historySheetId) return json(res, 400, { ok: false, error: "Missing HISTORY_SHEET_ID env" });
-
-    // Caller identity (their own token) — required to scope to their own history.
-    const callerRefresh = bodyParam(req, "refreshToken") || bodyParam(req, "refresh_token");
-    if(!callerRefresh) return json(res, 401, { ok: false, error: "Missing refreshToken" });
-    const callerEmail = await emailFromAccessToken(await refreshAccessToken(callerRefresh));
-    const isAdmin = cfg.adminEmails.includes(callerEmail);
 
     const access = await refreshAccessToken(ownerRefresh);   // owner token reads/clears the sheet
 

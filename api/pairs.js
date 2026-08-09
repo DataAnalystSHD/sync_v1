@@ -1,22 +1,31 @@
 import { json, methodNotAllowed, errorResponse } from "./_lib/http.js";
 import { getConfig, mustEnv } from "./_lib/config.js";
 import { encryptText } from "./_lib/crypto.js";
-import { refreshAccessToken, emailFromAccessToken } from "./_lib/google/oauth.js";
+import { refreshAccessToken } from "./_lib/google/oauth.js";
 import { parseGoogleSheetId, parseLarkBase, parseLarkSheetUrl } from "./_lib/urls.js";
+import { requireSso, isAdmin as ssoIsAdmin, atLeast } from "./_lib/sso.js";
 import {
   readAllPairs, appendPair, setActive, setPairInterval, setSyncMode, deletePairRow, updatePairFields, findPairByRowId,
 } from "./_services/pairs-store.js";
 
-// Identify the caller from their own refresh token, and get a storage token.
+// Identify the caller, and get a storage token.
+//
+// ตัวตนมาจากเซสชันของระบบกลาง ไม่ใช่ถอดจาก refresh token ของ Google อีกต่อไป
+// ส่วน refresh token ยังจำเป็น แต่เหลือหน้าที่เดียวคือเข้าถึง Google Sheets
+//
+// การแยกแบบนี้ปิดช่องเดิมไปด้วย: เมื่อก่อนใครได้ refresh token ของคนอื่นไป
+// (ซึ่งเก็บอยู่ใน localStorage) จะกลายเป็นคนนั้นทันที ได้ทั้งตัวตนและสิทธิ์แอดมิน
+// ตอนนี้ได้ไปก็ได้แค่สิทธิ์เข้า Sheets ของบัญชีนั้น ไม่ได้ตัวตนในเครื่องมือนี้
+//
 // Storage (the pairs sheet) is read/written with the OWNER token so any signed-in
 // user works regardless of their own access to that sheet; the caller's verified
 // email is what scopes them to their own rows. Admins see/act on everyone's.
-async function identify({ body, cfg }){
+async function identify({ body, sess }){
   const callerRefresh = body.refreshToken || body.refresh_token || "";
   if(!callerRefresh) throw new Error("Missing refreshToken");
   const callerAccess = await refreshAccessToken(callerRefresh);
-  const callerEmail  = await emailFromAccessToken(callerAccess);
-  const isAdmin = cfg.adminEmails.includes(callerEmail);
+  const callerEmail  = sess.email;
+  const isAdmin      = ssoIsAdmin(sess);
   const ownerRefresh = process.env.SYNC_OWNER_REFRESH_TOKEN;
   const storeAccess = ownerRefresh ? await refreshAccessToken(ownerRefresh) : callerAccess;
   return { callerRefresh, callerEmail, isAdmin, storeAccess };
@@ -96,12 +105,24 @@ function publicPair(p){
   };
 }
 
-async function handlePost({ req, res, cfg, secret }){
+async function handlePost({ req, res, cfg, secret, sess }){
   const body = req.body || {};
-  const { callerRefresh, callerEmail, isAdmin, storeAccess } = await identify({ body, cfg });
+
+  // POST ทำสองอย่าง: ไม่ส่ง URL มา = ขอดูรายการ · ส่งมา = สร้างรายการใหม่
+  // ตัดสินตั้งแต่ก่อนทำอะไร เพราะ identify() ข้างล่างยิงไป Google
+  // ถ้าเช็คทีหลัง คนไม่มีสิทธิ์จะทำให้เราไปกวน Google ฟรี ๆ และได้ error คนละเรื่องกับปัญหาจริง
+  const creating = !!(body.sheetUrl && body.larkUrl);
+  if(creating && !atLeast(sess.level, "edit")){
+    return json(res, 403, {
+      ok: false,
+      error: `สร้างรายการใหม่ต้องมีสิทธิ์ระดับ "edit" ขึ้นไป — ตอนนี้คุณมีระดับ "${sess.level}"`,
+    });
+  }
+
+  const { callerRefresh, callerEmail, isAdmin, storeAccess } = await identify({ body, sess });
 
   // No URLs → list saved pairs. A normal user sees only their own; admin sees all.
-  if(!body.sheetUrl || !body.larkUrl){
+  if(!creating){
     let pairs = await readAllPairs({ accessToken: storeAccess, cfg });
     if(!isAdmin) pairs = pairs.filter(p => ownsPair(p, callerEmail));
     json(res, 200, { ok: true, pairs: pairs.map(publicPair) });
@@ -147,12 +168,12 @@ async function handlePost({ req, res, cfg, secret }){
   json(res, 200, { ok: true, saved: true, direction, intervalMin });
 }
 
-async function handlePut({ req, res, cfg }){
+async function handlePut({ req, res, cfg, sess }){
   const body = req.body || {};
   const rowId = parseInt(body.rowId, 10);
   if(!rowId) throw new Error("Missing rowId");
 
-  const { callerEmail, isAdmin, storeAccess } = await identify({ body, cfg });
+  const { callerEmail, isAdmin, storeAccess } = await identify({ body, sess });
   const accessToken = storeAccess;
 
   // A user may only edit their own pair (admin may edit anyone's).
@@ -195,12 +216,12 @@ async function handlePut({ req, res, cfg }){
   json(res, 200, { ok: true, updated: true });
 }
 
-async function handleDelete({ req, res, cfg }){
+async function handleDelete({ req, res, cfg, sess }){
   const body = req.body || {};
   const rowId = parseInt(body.rowId, 10);
   if(!rowId) throw new Error("Missing rowId");
 
-  const { callerEmail, isAdmin, storeAccess } = await identify({ body, cfg });
+  const { callerEmail, isAdmin, storeAccess } = await identify({ body, sess });
 
   const target = await findPairByRowId({ accessToken: storeAccess, cfg, rowId });
   if(!target) return json(res, 404, { ok: false, error: "ไม่พบรายการนี้" });
@@ -215,9 +236,15 @@ export default async function handler(req, res){
     const cfg = getConfig();
     const secret = mustEnv("SYNC_SECRET");
 
-    if(req.method === "POST")   return await handlePost({ req, res, cfg, secret });
-    if(req.method === "PUT")    return await handlePut({ req, res, cfg });
-    if(req.method === "DELETE") return await handleDelete({ req, res, cfg });
+    // POST ทำสองอย่าง: ไม่ส่ง URL มา = ขอดูรายการ · ส่งมา = สร้างรายการใหม่
+    // จึงกันที่ระดับ view ก่อน แล้วยกระดับเป็น edit เฉพาะตอนสร้างจริง (ในตัว handlePost)
+    const need = req.method === "POST" ? "view" : "edit";
+    const sess = requireSso(req, res, need);
+    if(!sess) return;
+
+    if(req.method === "POST")   return await handlePost({ req, res, cfg, secret, sess });
+    if(req.method === "PUT")    return await handlePut({ req, res, cfg, sess });
+    if(req.method === "DELETE") return await handleDelete({ req, res, cfg, sess });
     methodNotAllowed(res);
   }catch(e){
     errorResponse(res, e);

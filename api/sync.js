@@ -9,6 +9,7 @@ import { logHistory } from "./_services/history.js";
 import { runOne } from "./_services/sync/runner.js";
 import { runKolSplit } from "./_services/sync/kol-split.js";
 import { notifyLarkBot, summarizeBatch } from "./_lib/lark/notify.js";
+import { requireSso, isAdmin as ssoIsAdmin } from "./_lib/sso.js";
 
 // Runs on every cron tick alongside the pairs sync. runKolSplit is a no-op
 // write when the KOL Base is unchanged (signature guard), so a 5-min poll is
@@ -245,7 +246,7 @@ async function handleCron({ req, res, cfg }){
 // "Run now" from the Cron Manager: run one saved pair immediately, ignoring its
 // interval. Uses the owner token to read the pair + its own encrypted token,
 // so it works regardless of who is logged in.
-async function handleRunRow({ res, cfg, rowId }){
+async function handleRunRow({ res, cfg, rowId, sess }){
   const ownerRefresh = process.env.SYNC_OWNER_REFRESH_TOKEN;
   if(!ownerRefresh) throw new Error("Missing SYNC_OWNER_REFRESH_TOKEN env");
   const secret = mustEnv("SYNC_SECRET");
@@ -254,6 +255,13 @@ async function handleRunRow({ res, cfg, rowId }){
   const p = await findPairByRowId({ accessToken: ownerAccess, cfg, rowId });
   if(!p) throw new Error(`No pair at row ${rowId}`);
   if(!p.refreshEnc) throw new Error("Pair has no stored credentials");
+
+  // เส้นนี้รันคู่ซิงก์ด้วย token ที่เก็บไว้ในตัวรายการ ไม่ใช่ token ของคนกด
+  // จึงต้องเช็คความเป็นเจ้าของเอง ไม่งั้นใครก็ยิง rowId ของคนอื่นให้รันได้
+  // (ที่หน้าเว็บเห็นแค่รายการตัวเองไม่ได้กันอะไร เพราะเรียก API ตรงก็ได้)
+  if(!ssoIsAdmin(sess) && String(p.user || "").trim().toLowerCase() !== sess.email){
+    return json(res, 403, { ok: false, error: "ไม่มีสิทธิ์สั่งรันรายการนี้" });
+  }
 
   const pairRefresh = decryptText(p.refreshEnc, secret);
   const accessToken = await refreshAccessToken(pairRefresh);
@@ -270,12 +278,12 @@ async function handleRunRow({ res, cfg, rowId }){
   }
 }
 
-async function handleManual({ req, res, cfg }){
+async function handleManual({ req, res, cfg, sess }){
   const body = req.body || {};
 
   // Cron Manager "Run now": run a single saved pair by its row id.
   const runRowId = parseInt(body.runRowId, 10);
-  if(runRowId) return await handleRunRow({ res, cfg, rowId: runRowId });
+  if(runRowId) return await handleRunRow({ res, cfg, rowId: runRowId, sess });
 
   const inputs = body.pairs || [];
   if(!Array.isArray(inputs) || inputs.length === 0) throw new Error("Missing pairs[]");
@@ -285,7 +293,9 @@ async function handleManual({ req, res, cfg }){
     const refreshToken = input.refreshToken || "";
     if(!refreshToken) throw new Error("Missing refreshToken in pair");
     const accessToken = await refreshAccessToken(refreshToken);
-    const user = input.userEmail || input.user || "manual";
+    // ชื่อที่ลงในประวัติต้องมาจากเซสชัน ไม่ใช่จาก body ที่เบราว์เซอร์ส่งมา
+    // ไม่งั้นใครก็แก้ให้ประวัติไปขึ้นชื่อคนอื่นได้ ซึ่งทำให้ log เชื่อถือไม่ได้ทั้งแผ่น
+    const user = sess.email;
 
     try{
       const r = await runOne({
@@ -314,8 +324,14 @@ async function handleManual({ req, res, cfg }){
 export default async function handler(req, res){
   const cfg = getConfig();
   try{
+    // GET = cron เรียก ยืนยันตัวด้วย CRON_SECRET ข้างใน handleCron (ไม่มีคนกด จึงไม่มีเซสชัน)
+    // POST = คนกดจากหน้าเว็บ ต้องผ่านระบบกลาง
     if(req.method === "GET")  return await handleCron({ req, res, cfg });
-    if(req.method === "POST") return await handleManual({ req, res, cfg });
+    if(req.method === "POST"){
+      const sess = requireSso(req, res, "edit");   // สั่งซิงก์คือเขียนข้อมูลปลายทาง
+      if(!sess) return;
+      return await handleManual({ req, res, cfg, sess });
+    }
     methodNotAllowed(res);
   }catch(e){
     errorResponse(res, e);
