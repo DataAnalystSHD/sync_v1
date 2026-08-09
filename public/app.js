@@ -148,7 +148,10 @@ function setAuthed(ok) {
   // แก้ไขอะไรไม่ได้ถ้าสิทธิ์จากระบบกลางมีแค่ระดับ "ดู"
   const canEdit = ok && (sso.level === 'edit' || sso.level === 'manage');
 
-  $('btnLogout').disabled       = !ok;
+  // ออกจากระบบต้องกดได้เสมอเมื่อล็อกอินแล้ว — ไม่ผูกกับการเชื่อม Google
+  // (เดิมปุ่มนี้แปลว่า "ตัด Google" จึงปิดไว้ตอนยังไม่เชื่อม แต่ตอนนี้มันคือ
+  //  ออกจากเครื่องมือทั้งหมด ถ้ายังปิดอยู่ คนที่ยังไม่เชื่อม Google จะออกไม่ได้)
+  $('btnLogout').disabled       = !sso.authed;
   $('sheetUrl').disabled        = !canEdit;
   $('larkUrl').disabled         = !canEdit;
   $('syncDirection').disabled   = !canEdit;

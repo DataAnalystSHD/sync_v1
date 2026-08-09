@@ -81,8 +81,13 @@
 
     <div class="topbar-right">
       <div class="auth-group">
-        <button class="primary" id="btnLogin"><span data-icon="key" data-size="14"></span> Login</button>
-        <button id="btnLogout" disabled>Logout</button>
+        <!--
+          ปุ่มนี้ไม่ใช่ "เข้าสู่ระบบ" อีกต่อไป — การเข้าสู่ระบบทำที่ระบบกลางก่อนถึงหน้านี้
+          หน้าที่ที่เหลือคือขอสิทธิ์เข้า Google Sheets ซึ่งเป็นคนละเรื่องกัน
+          ถ้ายังเขียนว่า Login คนจะงงว่าล็อกอินอยู่แล้วทำไมต้องล็อกอินอีก
+        -->
+        <button class="primary" id="btnLogin"><span data-icon="key" data-size="14"></span> เชื่อม Google</button>
+        <button id="btnLogout" disabled>ออกจากระบบ</button>
       </div>
       <div class="user-badge" id="authChip">
         <div class="user-dot"></div>
